@@ -1,0 +1,8 @@
+# fastembed 0.9.1 is the Python package pin for local ONNX embeddings.
+# It does not pin the downloaded ONNX artifact for
+# jinaai/jina-embeddings-v2-base-code. FastEmbed resolves those files
+# when LocalEmbeddingModel is constructed without an injected embedder.
+fastembed==0.9.1
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.0.0
