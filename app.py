@@ -1,7 +1,14 @@
 """FastAPI web interface for CodePilot AI repository analysis and grounded Q&A."""
+import hashlib
+import json
+import math
 import os
 from pathlib import Path
+import re
+import subprocess
+import tempfile
 import time
+import urllib.request
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -11,13 +18,7 @@ import Codepilot
 import ask_repository
 import chunk_pipeline
 from embeddings import EmbeddingError, LocalEmbeddingModel
-from retrieval_orchestration import (
-    RetrievalOrchestrationError,
-    build_retrieval_context,
-    search_context,
-)
 from grounded_answer import AnswerGenerationError, answer_from_results
-
 from openai_compatible import (
     LLMConfigurationError,
     LLMConnectionError,
@@ -26,8 +27,109 @@ from openai_compatible import (
     LLMTimeoutError,
     OpenAICompatibleClient,
 )
+from retrieval_orchestration import (
+    RetrievalOrchestrationError,
+    build_retrieval_context,
+    search_context,
+)
 
 app = FastAPI(title="CodePilot AI", version="1.0.0")
+
+_REPO_CACHE_DIR = Path(tempfile.gettempdir()) / "codepilot_repos"
+_CONTEXT_CACHE: dict[str, object] = {}
+
+
+def _is_git_url(value: str) -> bool:
+    """Return True if value looks like a remote Git/GitHub URL."""
+    s = value.strip()
+    return s.startswith(("http://", "https://", "git@")) or s.endswith(".git")
+
+
+def _resolve_repo_path(repo_input: str) -> str:
+    """Resolve a local path or clone/update a GitHub/Git URL into a local directory."""
+    raw = (repo_input or ".").strip()
+    if not _is_git_url(raw):
+        return raw
+
+    _REPO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    target = _REPO_CACHE_DIR / digest
+    if (target / ".git").is_dir():
+        proc = subprocess.run(
+            ["git", "-C", str(target), "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            # Keep existing clone if pull fails (e.g. detached or offline)
+            return str(target)
+        return str(target)
+
+    proc = subprocess.run(
+        ["git", "clone", "--depth", "1", raw, str(target)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "git clone failed").strip()
+        raise ValueError(f"Could not clone repository URL: {detail}")
+    return str(target)
+
+
+class _SafeLocalEmbeddingModel:
+    """Wrap LocalEmbeddingModel with small batches and 1-by-1 fallback to bound ONNX memory."""
+
+    def __init__(self):
+        self._inner = LocalEmbeddingModel()
+        self.model_name = self._inner.model_name
+        self.dimension = self._inner.dimension
+
+    def embed(self, texts):
+        """Embed texts in small batches, falling back to 1-by-1 on memory spikes."""
+        items = list(texts)
+        out = []
+        for idx in range(0, len(items), 4):
+            batch = items[idx : idx + 4]
+            try:
+                out.extend(self._inner.embed(batch))
+            except Exception:
+                for item in batch:
+                    out.append(self._inner.embed([item])[0])
+        return tuple(out)
+
+    def close(self):
+        """Release the underlying LocalEmbeddingModel."""
+        self._inner.close()
+
+
+class _FastHashEmbeddingModel:
+    """Lightweight deterministic feature-hash embedder for instant CPU/low-RAM search."""
+
+    model_name = "fast-code-hash-256"
+    dimension = 256
+
+    @staticmethod
+    def _encode(text: str) -> list[float]:
+        vec = [0.0] * 256
+        tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", text.lower())
+        if not tokens:
+            vec[0] = 1.0
+            return vec
+        for tok in tokens:
+            h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little")
+            vec[h % 256] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [v / norm for v in vec]
+
+    def embed(self, texts):
+        """Return one normalized 256-dim vector per text."""
+        return tuple(self._encode(t) for t in texts)
+
+    def close(self):
+        """No external resources to release."""
+
 
 _HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -55,7 +157,6 @@ _HTML = r"""<!DOCTYPE html>
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
 
-    /* Sidebar */
     .sidebar {
       width: 260px; flex-shrink: 0; background: var(--sidebar);
       border-right: 1px solid var(--border); padding: 1.25rem 1rem;
@@ -98,6 +199,9 @@ _HTML = r"""<!DOCTYPE html>
     .status-pill.pending {
       background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.35); color: #fbbf24;
     }
+    .status-pill.err {
+      background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5;
+    }
     .stat-row { display: flex; justify-content: space-between; font-size: 0.8rem; padding: 0.28rem 0; color: var(--muted); }
     .stat-row strong { color: #f8fafc; font-weight: 600; }
 
@@ -109,7 +213,6 @@ _HTML = r"""<!DOCTYPE html>
     }
     select:focus, input:focus { border-color: #7c3aed; }
 
-    /* Main */
     .main { flex: 1; padding: 1.5rem 2rem; max-width: 1200px; width: 100%; overflow-x: hidden; }
     .hero { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 1.25rem; }
     .hero .logo-badge { width: 46px; height: 46px; font-size: 1.05rem; border-radius: 12px; }
@@ -138,14 +241,21 @@ _HTML = r"""<!DOCTYPE html>
     .analysis-bar {
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 0.95rem 1.15rem; margin-bottom: 1.1rem;
-      display: grid; grid-template-columns: 1.5fr 1.3fr auto; gap: 1rem; align-items: center;
+      display: grid; grid-template-columns: 1.8fr 1.1fr auto; gap: 1rem; align-items: center;
     }
-    .repo-box { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
+    .repo-box { display: flex; align-items: center; gap: 0.65rem; min-width: 0; }
+    .repo-input-wrap { display: flex; gap: 0.45rem; align-items: center; margin-top: 0.25rem; }
     .repo-path-input {
-      background: transparent; border: 1px dashed transparent; color: #60a5fa;
-      font-size: 0.84rem; padding: 0.2rem 0.4rem; border-radius: 5px; width: 100%;
+      background: var(--card-inner); border: 1px solid var(--border); color: #93c5fd;
+      font-size: 0.83rem; padding: 0.4rem 0.6rem; border-radius: 6px; width: 100%; outline: none;
     }
-    .repo-path-input:hover, .repo-path-input:focus { border-color: #475569; background: var(--card-inner); outline: none; }
+    .repo-path-input:focus { border-color: #7c3aed; }
+    .btn-analyze-sm {
+      background: linear-gradient(135deg, #7c3aed, #4f46e5); color: #fff; border: none;
+      border-radius: 6px; padding: 0.42rem 0.85rem; font-size: 0.8rem; font-weight: 600;
+      cursor: pointer; white-space: nowrap;
+    }
+    .btn-analyze-sm:disabled { opacity: 0.6; cursor: wait; }
     .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem 1.25rem; font-size: 0.82rem; color: var(--muted); }
     .metrics-grid strong { color: #f8fafc; }
     .analysis-right { text-align: right; }
@@ -154,10 +264,11 @@ _HTML = r"""<!DOCTYPE html>
       color: #34d399; padding: 0.42rem 0.85rem; border-radius: 7px; font-size: 0.8rem;
       font-weight: 600; cursor: pointer;
     }
-    .btn-green:hover { background: rgba(16, 185, 129, 0.25); }
-    .elapsed { font-size: 0.73rem; color: var(--muted); margin-top: 0.35rem; }
+    .btn-green.err {
+      background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5;
+    }
+    .elapsed { font-size: 0.73rem; color: var(--muted); margin-top: 0.35rem; max-width: 220px; }
 
-    /* Tabs */
     .tabs { display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; }
     .tab-btn {
       background: transparent; border: none; color: var(--muted); padding: 0.65rem 1rem;
@@ -167,7 +278,6 @@ _HTML = r"""<!DOCTYPE html>
     .tab-btn:hover { color: #fff; }
     .tab-btn.active { color: #fff; border-bottom-color: #8b5cf6; background: rgba(139, 92, 246, 0.12); border-radius: 8px 8px 0 0; }
 
-    /* Ask bar */
     .ask-row { display: flex; gap: 0.65rem; margin-bottom: 1rem; }
     .ask-input {
       flex: 1; background: var(--card); border: 1px solid var(--border); color: #f8fafc;
@@ -181,7 +291,6 @@ _HTML = r"""<!DOCTYPE html>
     }
     .ask-btn:disabled { opacity: 0.6; cursor: wait; }
 
-    /* Answer card */
     .answer-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.15rem; }
     .answer-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.65rem; }
     .answer-title { display: flex; align-items: center; gap: 0.6rem; font-weight: 600; font-size: 0.98rem; }
@@ -211,15 +320,20 @@ _HTML = r"""<!DOCTYPE html>
     .source-item:hover, .source-item.active { background: rgba(59,130,246,0.12); border-color: rgba(59,130,246,0.35); }
 
     .list-panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; }
-    .file-list { max-height: 360px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 0.45rem; }
-    .file-chip { background: var(--card-inner); border: 1px solid var(--border); border-radius: 6px; padding: 0.45rem 0.65rem; font-size: 0.8rem; color: #cbd5e1; font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .file-list { max-height: 360px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 0.45rem; }
+    .file-chip { background: var(--card-inner); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.7rem; font-size: 0.8rem; color: #cbd5e1; font-family: ui-monospace, monospace; display: flex; justify-content: space-between; gap: 0.5rem; }
+    .file-chip span.meta { color: #64748b; font-size: 0.74rem; flex-shrink: 0; }
+    .summary-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.75rem; margin-bottom: 1rem; }
+    .sum-box { background: var(--card-inner); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; }
+    .sum-box .lbl { font-size: 0.75rem; color: var(--muted); }
+    .sum-box .val { font-size: 1.25rem; font-weight: 700; margin-top: 0.2rem; }
     .err-text { color: #fca5a5; }
     .hidden { display: none !important; }
 
     @media (max-width: 960px) {
       body { flex-direction: column; }
       .sidebar { width: 100%; }
-      .feature-grid, .analysis-bar, .evidence-grid { grid-template-columns: 1fr; }
+      .feature-grid, .analysis-bar, .evidence-grid, .summary-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -260,7 +374,8 @@ _HTML = r"""<!DOCTYPE html>
     <div>
       <div class="side-label">&#129521; Embedding Model</div>
       <select id="embedSelect">
-        <option value="jinaai/jina-embeddings-v2-base-code">jina-embeddings-v2-base-code</option>
+        <option value="fast">Fast Local Search (Instant CPU)</option>
+        <option value="onnx">jina-embeddings-v2-base-code (ONNX)</option>
       </select>
     </div>
   </aside>
@@ -279,7 +394,7 @@ _HTML = r"""<!DOCTYPE html>
         <div class="feature-icon fi-blue">&#128193;</div>
         <div>
           <div class="feature-title">Analyze Repository</div>
-          <div class="feature-desc">Parse your code, build indexes, and create a semantic search space.</div>
+          <div class="feature-desc">Parse local paths or GitHub URLs, build symbol indexes, and create code chunks.</div>
         </div>
       </div>
       <div class="feature-card" onclick="switchTab('ask')">
@@ -303,8 +418,11 @@ _HTML = r"""<!DOCTYPE html>
       <div class="repo-box">
         <div style="font-size:1.5rem;">&#128194;</div>
         <div style="flex:1; min-width:0;">
-          <div style="font-size:0.86rem; font-weight:600;">Repository</div>
-          <input id="repoPath" class="repo-path-input" value="." title="Click to edit repository path" />
+          <div style="font-size:0.86rem; font-weight:600;">Repository (Local Path or GitHub URL)</div>
+          <div class="repo-input-wrap">
+            <input id="repoPath" class="repo-path-input" value="." placeholder="Local path (.) or https://github.com/user/repo.git" onkeydown="if(event.key==='Enter') runAnalyze()" />
+            <button id="analyzeTriggerBtn" class="btn-analyze-sm" onclick="runAnalyze()">Analyze</button>
+          </div>
         </div>
       </div>
       <div class="metrics-grid">
@@ -326,7 +444,6 @@ _HTML = r"""<!DOCTYPE html>
       <button id="tabBtn-settings" class="tab-btn" onclick="switchTab('settings')">&#9881;&#65039; Settings</button>
     </div>
 
-    <!-- Ask Tab -->
     <section id="tab-ask">
       <div class="ask-row">
         <input id="question" class="ask-input" placeholder="How is vector search implemented in this project?" onkeydown="if(event.key==='Enter') runAsk()" />
@@ -356,29 +473,35 @@ _HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Structure Tab -->
     <section id="tab-structure" class="list-panel hidden">
       <div style="font-size:0.9rem;font-weight:600;margin-bottom:0.75rem;">Analyzed Files</div>
       <div id="fileList" class="file-list"></div>
     </section>
 
-    <!-- Summary Tab -->
     <section id="tab-summary" class="list-panel hidden">
       <div style="font-size:0.9rem;font-weight:600;margin-bottom:0.75rem;">Analysis Summary</div>
+      <div id="summaryCards" class="summary-grid"></div>
       <pre id="summaryPre" style="margin:0;font-size:0.83rem;color:#cbd5e1;white-space:pre-wrap;"></pre>
     </section>
 
-    <!-- Settings Tab -->
     <section id="tab-settings" class="list-panel hidden">
-      <div style="font-size:0.9rem;font-weight:600;margin-bottom:0.75rem;">Configuration</div>
+      <div style="font-size:0.9rem;font-weight:600;margin-bottom:0.75rem;">LLM &amp; Retrieval Configuration</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.85rem;">
         <div>
           <div class="side-label">Ollama / OpenAI Base URL</div>
           <input id="baseUrl" class="side-input" value="http://localhost:11434/v1" />
         </div>
         <div>
+          <div class="side-label">API Key (optional, for cloud LLMs)</div>
+          <input id="apiKey" class="side-input" type="password" placeholder="Leave blank for local Ollama" />
+        </div>
+        <div>
           <div class="side-label">Top K Results</div>
           <input id="topK" class="side-input" type="number" min="1" value="5" />
+        </div>
+        <div>
+          <div class="side-label">Custom Model Name (overrides dropdown if set)</div>
+          <input id="customModel" class="side-input" placeholder="e.g. qwen2.5-coder:1.5b or gpt-4o-mini" />
         </div>
       </div>
     </section>
@@ -443,10 +566,14 @@ _HTML = r"""<!DOCTYPE html>
 
     async function runAnalyze() {
       const btn = document.getElementById('analyzeBtn');
+      const trig = document.getElementById('analyzeTriggerBtn');
       const pill = document.getElementById('sideStatus');
+      btn.className = 'btn-green';
       btn.textContent = 'Analyzing...';
+      trig.disabled = true;
       pill.className = 'status-pill pending';
       pill.textContent = 'Analyzing...';
+      document.getElementById('elapsedText').textContent = 'Cloning / scanning repository...';
       try {
         const res = await fetch('/api/analyze', {
           method: 'POST',
@@ -454,7 +581,7 @@ _HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ repo_path: document.getElementById('repoPath').value })
         });
         const d = await res.json();
-        if (d.error) throw new Error(d.error);
+        if (!res.ok || d.error) throw new Error(d.error || d.detail || 'Analysis failed');
         for (const id of ['sFiles', 'mFiles']) document.getElementById(id).textContent = d.files_analyzed;
         for (const id of ['sFuncs', 'mFuncs']) document.getElementById(id).textContent = d.functions;
         for (const id of ['sClasses', 'mClasses']) document.getElementById(id).textContent = d.classes;
@@ -462,26 +589,33 @@ _HTML = r"""<!DOCTYPE html>
         pill.className = 'status-pill';
         pill.innerHTML = '&#10004; Repository Analyzed';
         btn.innerHTML = '&#10003; Analysis Completed';
+        document.getElementById('analysisCheck').textContent = '✔';
         document.getElementById('elapsedText').textContent = `Completed in ${d.elapsed_seconds}s`;
         const fileList = document.getElementById('fileList');
-        fileList.innerHTML = d.files.map(f => `<div class="file-chip" title="${f}">${f}</div>`).join('');
+        fileList.innerHTML = (d.file_details || []).map(f => `<div class="file-chip" title="${f.path}"><span>${f.path}</span><span class="meta">${f.symbols} sym</span></div>`).join('');
+        document.getElementById('summaryCards').innerHTML = `
+          <div class="sum-box"><div class="lbl">Files</div><div class="val">${d.files_analyzed}</div></div>
+          <div class="sum-box"><div class="lbl">Functions</div><div class="val">${d.functions}</div></div>
+          <div class="sum-box"><div class="lbl">Classes</div><div class="val">${d.classes}</div></div>
+          <div class="sum-box"><div class="lbl">Chunks</div><div class="val">${d.chunks_built}</div></div>
+        `;
         document.getElementById('summaryPre').textContent = JSON.stringify({
-          root: d.root,
-          files_analyzed: d.files_analyzed,
+          resolved_root: d.root,
           symbols_indexed: d.symbols_indexed,
-          functions: d.functions,
-          classes: d.classes,
-          chunks_built: d.chunks_built,
           inspection_complete: d.inspection_complete,
           chunk_complete: d.chunk_complete,
           chunk_failures: d.chunk_failures,
           elapsed_seconds: d.elapsed_seconds
         }, null, 2);
       } catch (e) {
-        pill.className = 'status-pill pending';
+        pill.className = 'status-pill err';
         pill.textContent = 'Analysis Failed';
+        btn.className = 'btn-green err';
         btn.textContent = 'Retry Analysis';
+        document.getElementById('analysisCheck').textContent = '✖';
         document.getElementById('elapsedText').textContent = e.message;
+      } finally {
+        trig.disabled = false;
       }
     }
 
@@ -492,9 +626,10 @@ _HTML = r"""<!DOCTYPE html>
       const body = document.getElementById('answerBody');
       const badge = document.getElementById('confidenceBadge');
       const grid = document.getElementById('evidenceGrid');
+      const chosenModel = document.getElementById('customModel').value.trim() || document.getElementById('modelSelect').value;
       btn.disabled = true;
       body.className = 'answer-body';
-      body.textContent = 'Embedding repository and querying ' + document.getElementById('modelSelect').value + '...';
+      body.textContent = 'Indexing repository and querying ' + chosenModel + '...';
       badge.classList.add('hidden');
       grid.classList.add('hidden');
       try {
@@ -505,7 +640,9 @@ _HTML = r"""<!DOCTYPE html>
             repo_path: document.getElementById('repoPath').value,
             question: q,
             base_url: document.getElementById('baseUrl').value,
-            model: document.getElementById('modelSelect').value,
+            model: chosenModel,
+            api_key: document.getElementById('apiKey').value.trim() || null,
+            embedding_mode: document.getElementById('embedSelect').value,
             top_k: Number(document.getElementById('topK').value) || 5
           })
         });
@@ -559,6 +696,7 @@ class AskRequest(BaseModel):
     model: str = os.environ.get("CODEPILOT_MODEL") or ask_repository.DEFAULT_MODEL
     top_k: int = ask_repository.DEFAULT_TOP_K
     api_key: str | None = None
+    embedding_mode: str = "fast"
 
 
 def _read_snippet(repo_root: str, file_path: str, start_line: int, end_line: int) -> list[dict]:
@@ -595,9 +733,6 @@ def health() -> dict:
 @app.get("/api/models")
 def list_models() -> dict:
     """Return locally available Ollama model names if reachable."""
-    import json
-    import urllib.request
-
     try:
         with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=1.5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -612,33 +747,37 @@ def list_models() -> dict:
 
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest) -> dict:
-    """Inspect a repository, count symbols, and build chunks."""
+    """Inspect a local path or GitHub URL, count symbols, and build chunks."""
     started = time.perf_counter()
     try:
-        report = Codepilot.inspect_repository(req.repo_path, retain_source=True)
+        resolved_path = _resolve_repo_path(req.repo_path)
+        report = Codepilot.inspect_repository(resolved_path, retain_source=True)
         defs = Codepilot.build_definition_index(report.results)
         chunk_report = chunk_pipeline.build_chunk_report(report)
-    except (Codepilot.RepositoryDiscoveryError, ValueError, TypeError) as exc:
+    except (Codepilot.RepositoryDiscoveryError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         return {"error": str(exc)}
+    except Exception as exc:
+        return {"error": f"Analysis failed: {exc}"}
 
     classes = 0
     functions = 0
+    file_details = []
+    root_path = Path(report.root).resolve()
+
     for item in report.results:
-        for sym in item.get("code_structure", {}).get("symbols", ()):
+        syms = item.get("code_structure", {}).get("symbols", ())
+        for sym in syms:
             kind = sym.get("kind")
             if kind == "class":
                 classes += 1
             elif kind in ("function", "method", "async_function", "async_method"):
                 functions += 1
-
-    root_path = Path(report.root).resolve()
-    rel_files = []
-    for r in report.results:
-        p = Path(r["file_path"])
+        p = Path(item["file_path"])
         try:
-            rel_files.append(str(p.relative_to(root_path)))
+            rel = str(p.relative_to(root_path))
         except ValueError:
-            rel_files.append(str(p))
+            rel = str(p)
+        file_details.append({"path": rel, "symbols": len(syms)})
 
     return {
         "root": report.root,
@@ -653,43 +792,15 @@ def analyze(req: AnalyzeRequest) -> dict:
         "chunk_complete": chunk_report.complete,
         "chunk_failures": len(chunk_report.failures),
         "elapsed_seconds": round(time.perf_counter() - started, 2),
-        "files": rel_files,
+        "file_details": file_details,
     }
-
-
-class _SafeLocalEmbeddingModel:
-    """Wrap LocalEmbeddingModel with small batches and 1-by-1 fallback to bound ONNX memory."""
-
-    def __init__(self):
-        self._inner = LocalEmbeddingModel()
-        self.model_name = self._inner.model_name
-        self.dimension = self._inner.dimension
-
-    def embed(self, texts):
-        """Embed texts in small batches, falling back to 1-by-1 on memory spikes."""
-        items = list(texts)
-        out = []
-        for idx in range(0, len(items), 4):
-            batch = items[idx : idx + 4]
-            try:
-                out.extend(self._inner.embed(batch))
-            except Exception:
-                for item in batch:
-                    out.append(self._inner.embed([item])[0])
-        return tuple(out)
-
-    def close(self):
-        """Release the underlying LocalEmbeddingModel."""
-        self._inner.close()
-
-
-_CONTEXT_CACHE: dict[str, object] = {}
 
 
 @app.post("/api/ask")
 def ask(req: AskRequest) -> dict:
-    """Answer one repository question using cached local embeddings and an LLM."""
+    """Answer one repository question using cached embeddings and an LLM."""
     try:
+        resolved_path = _resolve_repo_path(req.repo_path)
         resolved_key = req.api_key or os.environ.get("OPENAI_API_KEY") or None
         if resolved_key:
             client = OpenAICompatibleClient(
@@ -705,16 +816,21 @@ def ask(req: AskRequest) -> dict:
                 model=req.model,
                 timeout=ask_repository.DEFAULT_TIMEOUT,
             )
-        cache_key = str(Path(req.repo_path).resolve())
+
+        mode = "onnx" if req.embedding_mode == "onnx" else "fast"
+        cache_key = f"{mode}:{Path(resolved_path).resolve()}"
         context = _CONTEXT_CACHE.get(cache_key)
         if context is None:
-            embedding_model = _SafeLocalEmbeddingModel()
+            embedding_model = (
+                _SafeLocalEmbeddingModel() if mode == "onnx" else _FastHashEmbeddingModel()
+            )
             context = build_retrieval_context(
-                req.repo_path,
+                resolved_path,
                 model=embedding_model,
                 batch_size=16,
             )
             _CONTEXT_CACHE[cache_key] = context
+
         results = search_context(context, req.question, top_k=req.top_k)
         found = answer_from_results(results, req.question, llm=client)
     except (
@@ -729,6 +845,7 @@ def ask(req: AskRequest) -> dict:
         AnswerGenerationError,
         TypeError,
         ValueError,
+        subprocess.SubprocessError,
     ) as exc:
         return {"error": str(exc)}
     except Exception as exc:
@@ -742,7 +859,7 @@ def ask(req: AskRequest) -> dict:
                 "file_path": c.file_path,
                 "start_line": c.start_line,
                 "end_line": c.end_line,
-                "lines": _read_snippet(req.repo_path, c.file_path, c.start_line, c.end_line),
+                "lines": _read_snippet(resolved_path, c.file_path, c.start_line, c.end_line),
             }
             for c in found.citations
         ],
