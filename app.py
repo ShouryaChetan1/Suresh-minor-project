@@ -1,4 +1,5 @@
 """FastAPI web interface for CodePilot AI repository analysis and grounded Q&A."""
+import gc
 import hashlib
 import json
 import math
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 import Codepilot
 import ask_repository
 import chunk_pipeline
-from embeddings import EmbeddingError, LocalEmbeddingModel
+from embeddings import EmbeddingError, LocalEmbeddingModel, embed_documents
 from grounded_answer import AnswerGenerationError, answer_from_results
 from openai_compatible import (
     LLMConfigurationError,
@@ -27,7 +28,9 @@ from openai_compatible import (
     LLMTimeoutError,
     OpenAICompatibleClient,
 )
+from retrieval import build_retrieval_index
 from retrieval_orchestration import (
+    RetrievalContext,
     RetrievalOrchestrationError,
     build_retrieval_context,
     search_context,
@@ -109,13 +112,12 @@ class _SafeLocalEmbeddingModel:
 class _FastHashEmbeddingModel:
     """Lightweight deterministic feature-hash embedder for instant CPU/low-RAM search."""
 
-    model_name = "fast-code-hash-1024"
-    dimension = 1024
+    model_name = "fast-code-hash-256"
+    dimension = 256
 
     @staticmethod
     def _encode(text: str) -> list[float]:
-        vec = [0.0] * 1024
-        # Split camelCase/snake_case and keep full identifiers for strong code matching
+        vec = [0.0] * 256
         raw_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", text)
         tokens = []
         for tok in raw_tokens:
@@ -129,16 +131,16 @@ class _FastHashEmbeddingModel:
             return vec
         for i, tok in enumerate(tokens):
             h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little")
-            vec[h % 1024] += 1.0
+            vec[h % 256] += 1.0
             if i + 1 < len(tokens):
                 bg = f"{tok}_{tokens[i + 1]}"
                 hb = int.from_bytes(hashlib.blake2b(bg.encode("utf-8"), digest_size=4).digest(), "little")
-                vec[hb % 1024] += 0.75
+                vec[hb % 256] += 0.75
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         return [v / norm for v in vec]
 
     def embed(self, texts):
-        """Return one normalized 1024-dim vector per text."""
+        """Return one normalized 256-dim vector per text."""
         return tuple(self._encode(t) for t in texts)
 
     def close(self):
@@ -578,6 +580,18 @@ _HTML = r"""<!DOCTYPE html>
       } catch (_) {}
     }
 
+    async function parseJsonSafe(res) {
+      const text = await res.text();
+      if (!text || !text.trim()) {
+        throw new Error(`Empty response from server (HTTP ${res.status}). Check server memory or LLM endpoint.`);
+      }
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        throw new Error(`Invalid server response (HTTP ${res.status}): ${text.slice(0, 160)}`);
+      }
+    }
+
     async function runAnalyze() {
       const btn = document.getElementById('analyzeBtn');
       const trig = document.getElementById('analyzeTriggerBtn');
@@ -594,7 +608,7 @@ _HTML = r"""<!DOCTYPE html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ repo_path: document.getElementById('repoPath').value })
         });
-        const d = await res.json();
+        const d = await parseJsonSafe(res);
         if (!res.ok || d.error) throw new Error(d.error || d.detail || 'Analysis failed');
         for (const id of ['sFiles', 'mFiles']) document.getElementById(id).textContent = d.files_analyzed;
         for (const id of ['sFuncs', 'mFuncs']) document.getElementById(id).textContent = d.functions;
@@ -660,7 +674,7 @@ _HTML = r"""<!DOCTYPE html>
             top_k: Number(document.getElementById('topK').value) || 5
           })
         });
-        const d = await res.json();
+        const d = await parseJsonSafe(res);
         if (!res.ok || d.error) throw new Error(d.error || d.detail || 'Request failed');
         body.innerHTML = formatAnswerHtml(d.answer);
         badge.textContent = 'Confidence: ' + d.confidence;
@@ -793,14 +807,26 @@ def analyze(req: AnalyzeRequest) -> dict:
             rel = str(p)
         file_details.append({"path": rel, "symbols": len(syms)})
 
-    # Pre-warm fast retrieval context so Ask a Question is instant
+    # Reuse already-built chunks to cache fast retrieval context with minimal RAM
     try:
         cache_key = f"fast:{Path(resolved_path).resolve()}"
         if cache_key not in _CONTEXT_CACHE:
-            _CONTEXT_CACHE[cache_key] = build_retrieval_context(
-                resolved_path,
-                model=_FastHashEmbeddingModel(),
-                batch_size=64,
+            _CONTEXT_CACHE.clear()
+            gc.collect()
+            fast_model = _FastHashEmbeddingModel()
+            docs = build_retrieval_index(chunk_report.index)
+            vecs = embed_documents(docs, model=fast_model, batch_size=64)
+            _CONTEXT_CACHE[cache_key] = RetrievalContext(
+                report.root,
+                docs,
+                vecs,
+                fast_model,
+                chunk_report.failures,
+                report.skipped,
+                report.complete,
+                chunk_report.complete,
+                report.truncated,
+                report.truncation_reason,
             )
     except Exception:
         pass
@@ -847,6 +873,8 @@ def ask(req: AskRequest) -> dict:
         cache_key = f"{mode}:{Path(resolved_path).resolve()}"
         context = _CONTEXT_CACHE.get(cache_key)
         if context is None:
+            _CONTEXT_CACHE.clear()
+            gc.collect()
             embedding_model = (
                 _SafeLocalEmbeddingModel() if mode == "onnx" else _FastHashEmbeddingModel()
             )
@@ -859,12 +887,21 @@ def ask(req: AskRequest) -> dict:
 
         results = search_context(context, req.question, top_k=req.top_k)
         found = answer_from_results(results, req.question, llm=client)
+    except LLMConnectionError as exc:
+        if "localhost:11434" in req.base_url or "127.0.0.1:11434" in req.base_url:
+            return {
+                "error": (
+                    f"{exc}. Local Ollama is not reachable here — if you are running on a cloud "
+                    "host like Render, open Settings and set Base URL + API Key to a hosted "
+                    "OpenAI-compatible LLM (e.g. Groq, OpenRouter, or OpenAI)."
+                )
+            }
+        return {"error": str(exc)}
     except (
         Codepilot.RepositoryDiscoveryError,
         RetrievalOrchestrationError,
         EmbeddingError,
         LLMConfigurationError,
-        LLMConnectionError,
         LLMTimeoutError,
         LLMHTTPError,
         LLMResponseError,
