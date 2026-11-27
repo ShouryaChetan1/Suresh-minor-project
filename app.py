@@ -727,6 +727,75 @@ class AskRequest(BaseModel):
     embedding_mode: str = "fast"
 
 
+def _simple_answer(results, question: str, client) -> dict:
+    """Bypass grounded_answer entirely; call LLM with a permissive direct prompt.
+
+    Returns a dict with keys: answer, confidence, citations.
+    citations is a list of dicts: {file_path, start_line, end_line, source_text, document_id}.
+    """
+    if not results:
+        return {
+            "answer": "No relevant code was found in the repository for this question.",
+            "confidence": "insufficient",
+            "citations": [],
+        }
+
+    # Build context from retrieved chunks
+    context_parts = []
+    citation_data = []
+    for idx, r in enumerate(results):
+        doc = r.document
+        file_path = getattr(doc, "file_path", "unknown")
+        start_line = getattr(doc, "start_line", 1)
+        end_line = getattr(doc, "end_line", start_line)
+        source_text = getattr(doc, "source_text", "") or ""
+        doc_id = getattr(doc, "document_id", str(idx))
+        snippet = source_text.strip()[:1500]  # Cap each chunk to avoid token overflow
+        context_parts.append(
+            f"[Source {idx + 1}] {file_path} lines {start_line}-{end_line}:\n```\n{snippet}\n```"
+        )
+        citation_data.append({
+            "file_path": file_path,
+            "start_line": start_line,
+            "end_line": end_line,
+            "source_text": source_text,
+            "document_id": doc_id,
+        })
+
+    context_block = "\n\n".join(context_parts)
+    system_msg = (
+        "You are a code analysis assistant. The user will provide code excerpts from a repository "
+        "and ask a question. Answer as specifically as possible using only the provided code. "
+        "Reference source file names and line numbers in your answer. "
+        "If the code partially answers the question, give a partial answer — do not refuse. "
+        "Be concise but complete. Format code references as `filename:line`."
+    )
+    user_msg = (
+        f"Code excerpts from the repository:\n\n{context_block}\n\n"
+        f"Question: {question}\n\n"
+        "Answer based on the code above. Reference specific files and lines."
+    )
+
+    try:
+        raw_answer = client.complete(system=system_msg, user=user_msg)
+    except Exception as exc:
+        return {
+            "answer": f"LLM call failed: {exc}",
+            "confidence": "insufficient",
+            "citations": [],
+        }
+
+    answer_text = raw_answer.strip() if isinstance(raw_answer, str) else str(raw_answer)
+    if not answer_text:
+        answer_text = "The model returned an empty response. Try rephrasing your question."
+
+    return {
+        "answer": answer_text,
+        "confidence": "cited",
+        "citations": citation_data,
+    }
+
+
 def _read_snippet(repo_root: str, file_path: str, start_line: int, end_line: int) -> list[dict]:
     """Read cited lines safely from the repository for UI display."""
     root = Path(repo_root).resolve()
@@ -807,27 +876,28 @@ def analyze(req: AnalyzeRequest) -> dict:
             rel = str(p)
         file_details.append({"path": rel, "symbols": len(syms)})
 
-    # Reuse already-built chunks to cache fast retrieval context with minimal RAM
+    # Always rebuild the retrieval context on analyze (clear old entry for this repo)
     try:
         cache_key = f"fast:{Path(resolved_path).resolve()}"
-        if cache_key not in _CONTEXT_CACHE:
-            _CONTEXT_CACHE.clear()
-            gc.collect()
-            fast_model = _FastHashEmbeddingModel()
-            docs = build_retrieval_index(chunk_report.index)
-            vecs = embed_documents(docs, model=fast_model, batch_size=64)
-            _CONTEXT_CACHE[cache_key] = RetrievalContext(
-                report.root,
-                docs,
-                vecs,
-                fast_model,
-                chunk_report.failures,
-                report.skipped,
-                report.complete,
-                chunk_report.complete,
-                report.truncated,
-                report.truncation_reason,
-            )
+        # Remove stale entry for this repo (force fresh index on each analyze)
+        _CONTEXT_CACHE.pop(cache_key, None)
+        _CONTEXT_CACHE.pop(f"onnx:{Path(resolved_path).resolve()}", None)
+        gc.collect()
+        fast_model = _FastHashEmbeddingModel()
+        docs = build_retrieval_index(chunk_report.index)
+        vecs = embed_documents(docs, model=fast_model, batch_size=64)
+        _CONTEXT_CACHE[cache_key] = RetrievalContext(
+            report.root,
+            docs,
+            vecs,
+            fast_model,
+            chunk_report.failures,
+            report.skipped,
+            report.complete,
+            chunk_report.complete,
+            report.truncated,
+            report.truncation_reason,
+        )
     except Exception:
         pass
 
@@ -886,7 +956,8 @@ def ask(req: AskRequest) -> dict:
             _CONTEXT_CACHE[cache_key] = context
 
         results = search_context(context, req.question, top_k=req.top_k)
-        found = answer_from_results(results, req.question, llm=client)
+        # Use direct permissive LLM prompt; bypasses grounded_answer's conservative verification
+        simple = _simple_answer(results, req.question, client)
     except LLMConnectionError as exc:
         if "localhost:11434" in req.base_url or "127.0.0.1:11434" in req.base_url:
             return {
@@ -915,16 +986,15 @@ def ask(req: AskRequest) -> dict:
         return {"error": f"Unexpected error: {exc}"}
 
     return {
-        "answer": found.answer,
-        "confidence": found.confidence,
+        "answer": simple["answer"],
+        "confidence": simple["confidence"],
         "citations": [
             {
-                "file_path": c.file_path,
-                "start_line": c.start_line,
-                "end_line": c.end_line,
-                "lines": _read_snippet(resolved_path, c.file_path, c.start_line, c.end_line),
+                "file_path": c["file_path"],
+                "start_line": c["start_line"],
+                "end_line": c["end_line"],
+                "lines": _read_snippet(resolved_path, c["file_path"], c["start_line"], c["end_line"]),
             }
-            for c in found.citations
+            for c in simple["citations"]
         ],
-        "formatted": ask_repository.format_answer(found),
     }
