@@ -51,6 +51,11 @@ def _resolve_repo_path(repo_input: str) -> str:
     if not _is_git_url(raw):
         return raw
 
+    # Normalize browser GitHub URLs like https://github.com/user/repo/ or .../tree/main
+    if raw.startswith(("http://", "https://")) and "/tree/" in raw:
+        raw = raw.split("/tree/", 1)[0]
+    raw = raw.rstrip("/")
+
     _REPO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     target = _REPO_CACHE_DIR / digest
@@ -61,9 +66,6 @@ def _resolve_repo_path(repo_input: str) -> str:
             text=True,
             timeout=60,
         )
-        if proc.returncode != 0:
-            # Keep existing clone if pull fails (e.g. detached or offline)
-            return str(target)
         return str(target)
 
     proc = subprocess.run(
@@ -107,24 +109,36 @@ class _SafeLocalEmbeddingModel:
 class _FastHashEmbeddingModel:
     """Lightweight deterministic feature-hash embedder for instant CPU/low-RAM search."""
 
-    model_name = "fast-code-hash-256"
-    dimension = 256
+    model_name = "fast-code-hash-1024"
+    dimension = 1024
 
     @staticmethod
     def _encode(text: str) -> list[float]:
-        vec = [0.0] * 256
-        tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", text.lower())
+        vec = [0.0] * 1024
+        # Split camelCase/snake_case and keep full identifiers for strong code matching
+        raw_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", text)
+        tokens = []
+        for tok in raw_tokens:
+            low = tok.lower()
+            tokens.append(low)
+            for part in low.split("_"):
+                if len(part) >= 2 and part != low:
+                    tokens.append(part)
         if not tokens:
             vec[0] = 1.0
             return vec
-        for tok in tokens:
+        for i, tok in enumerate(tokens):
             h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little")
-            vec[h % 256] += 1.0
+            vec[h % 1024] += 1.0
+            if i + 1 < len(tokens):
+                bg = f"{tok}_{tokens[i + 1]}"
+                hb = int.from_bytes(hashlib.blake2b(bg.encode("utf-8"), digest_size=4).digest(), "little")
+                vec[hb % 1024] += 0.75
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         return [v / norm for v in vec]
 
     def embed(self, texts):
-        """Return one normalized 256-dim vector per text."""
+        """Return one normalized 1024-dim vector per text."""
         return tuple(self._encode(t) for t in texts)
 
     def close(self):
@@ -778,6 +792,18 @@ def analyze(req: AnalyzeRequest) -> dict:
         except ValueError:
             rel = str(p)
         file_details.append({"path": rel, "symbols": len(syms)})
+
+    # Pre-warm fast retrieval context so Ask a Question is instant
+    try:
+        cache_key = f"fast:{Path(resolved_path).resolve()}"
+        if cache_key not in _CONTEXT_CACHE:
+            _CONTEXT_CACHE[cache_key] = build_retrieval_context(
+                resolved_path,
+                model=_FastHashEmbeddingModel(),
+                batch_size=64,
+            )
+    except Exception:
+        pass
 
     return {
         "root": report.root,
